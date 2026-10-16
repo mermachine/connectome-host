@@ -8,7 +8,7 @@
  * (subagents/lessons/retrieval).
  */
 import { describe, expect, test } from 'bun:test';
-import { buildFrameworkStrategy } from '../src/framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy } from '../src/framework-strategy.js';
 import { DEFAULT_RECIPE, validateRecipe } from '../src/recipe.js';
 
 function recipe(agent: Record<string, unknown> = {}) {
@@ -59,6 +59,79 @@ describe('standard-recipe memory defaults', () => {
     const config = configView(strategy);
     expect(config.adaptiveResolution).toBe(false);
     expect(config.foldingStrategy).toBeUndefined();
+  });
+
+  test('productionBudgetTokens is passed through exactly and omission stays omitted', () => {
+    const configured = buildFrameworkStrategy(
+      recipe({
+        name: 'Mira',
+        strategy: { type: 'autobiographical', productionBudgetTokens: 123_456 },
+      }),
+      'some-model',
+      'America/Los_Angeles',
+    );
+    expect(configView(configured).productionBudgetTokens).toBe(123_456);
+
+    const omitted = buildFrameworkStrategy(
+      recipe({ name: 'Mira', strategy: { type: 'autobiographical' } }),
+      'some-model',
+      'America/Los_Angeles',
+    );
+    expect(configView(omitted).productionBudgetTokens).toBeUndefined();
+  });
+
+  test('source-only refusal fallback is validated and passed through exactly', () => {
+    const configured = buildFrameworkStrategy(
+      recipe({
+        name: 'Mira',
+        strategy: {
+          type: 'autobiographical',
+          compressionRefusalCurveFallbacks: 0,
+          compressionSourceOnlyFallback: true,
+          compressionSplitFallback: true,
+          compressionSplitPlaceholder: true,
+        },
+      }),
+      'some-model',
+      'UTC',
+    );
+    expect(configView(configured).compressionRefusalCurveFallbacks).toBe(0);
+    expect(configView(configured).compressionSourceOnlyFallback).toBe(true);
+    expect(configView(configured).compressionSplitFallback).toBe(true);
+    expect(configView(configured).compressionSplitPlaceholder).toBe(true);
+    expect(() => recipe({
+      strategy: {
+        type: 'autobiographical',
+        compressionSourceOnlyFallback: 'yes',
+      },
+    })).toThrow(/compressionSourceOnlyFallback must be a boolean/);
+    expect(() => recipe({
+      strategy: {
+        type: 'autobiographical',
+        compressionSplitFallback: 'yes',
+      },
+    })).toThrow(/compressionSplitFallback must be a boolean/);
+    expect(() => recipe({
+      strategy: {
+        type: 'autobiographical',
+        compressionSplitPlaceholder: 'yes',
+      },
+    })).toThrow(/compressionSplitPlaceholder must be a boolean/);
+  });
+
+  test('resolved live system prompt is wired to the named context manager', () => {
+    const calls: Array<string | undefined> = [];
+    const contextManager = { setSystemPrompt: (text: string | undefined) => calls.push(text) };
+    const framework = {
+      getAllAgents: () => [
+        { name: 'Other', getContextManager: () => ({}) },
+        { name: 'Mira', getContextManager: () => contextManager },
+      ],
+    };
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(true);
+    expect(calls).toEqual(['live-prefix']);
+    expect(applyAgentSystemPrompt(framework, 'Mira', '')).toBe(false);
+    expect(applyAgentSystemPrompt(framework, 'Missing', 'x')).toBe(false);
   });
 
   test('explicit recipe values override the defaults', () => {

@@ -7,8 +7,11 @@ Built on the Connectome stack: [@animalabs/agent-framework](https://github.com/a
 ## Quick start
 
 ```bash
-# Prerequisites: Bun, Rust toolchain, and provider credentials
+# Prerequisites: Bun, Rust toolchain, and one provider auth mode.
+# Anthropic API key:
 export ANTHROPIC_API_KEY=sk-ant-...
+# Or Claude Code subscription OAuth from the local credential store:
+# export ANTHROPIC_SUBSCRIPTION_AUTH=1
 
 bun install
 bun src/index.ts                              # generic assistant
@@ -154,7 +157,10 @@ npm install
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | (required) | Anthropic API key |
+| `ANTHROPIC_API_KEY` | (required unless another Anthropic auth mode is enabled) | Anthropic API key |
+| `ANTHROPIC_AUTH_TOKEN` | — | Static Anthropic OAuth bearer token; does not refresh |
+| `ANTHROPIC_SUBSCRIPTION_AUTH` | `false` | Read Claude Code subscription OAuth credentials without modifying them; connects directly to Anthropic and ignores `ANTHROPIC_BASE_URL`. Run `/login` in Claude Code when the shared token expires or is rejected. |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code credential directory (or matching macOS Keychain profile) for subscription auth |
 | `OPENAI_API_KEY` | — | OpenAI Platform key for `openai-responses` recipes |
 | `CODEX_BINARY` | `codex` | Codex CLI executable for `openai-codex` subscription auth |
 | `CODEX_HOME` | `~/.codex` | Codex credential/config directory |

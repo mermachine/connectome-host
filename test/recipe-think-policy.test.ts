@@ -28,6 +28,13 @@ describe('recipe sameRoundThinkTextPolicy', () => {
     expect(Object.prototype.hasOwnProperty.call(config, 'sameRoundThinkTextPolicy')).toBe(false);
   });
 
+  test('explicit native thinking off is preserved in the Agent Framework config', () => {
+    const parsed = validateRecipe(recipe({ thinking: { enabled: false } }));
+    expect(parsed.agent.thinking).toEqual({ enabled: false });
+    expect(buildFrameworkAgentConfig(parsed, 'agent', 'claude-opus-4-6', undefined).thinking)
+      .toEqual({ enabled: false });
+  });
+
   test('invalid strings and types are rejected', () => {
     expect(() => validateRecipe(recipe({ sameRoundThinkTextPolicy: 'secret' })))
       .toThrow(/sameRoundThinkTextPolicy/);

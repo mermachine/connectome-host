@@ -16,6 +16,7 @@ import { IdentityModule } from '../src/modules/identity-module.ts';
 import { McplAdminModule } from '../src/modules/mcpl-admin-module.ts';
 import { ObserversModule } from '../src/modules/observers-module.ts';
 
+const REQUEST_BODY_MAX_FOR_TEST = 256 * 1024;
 const call = (name: string, input: unknown) => ({ id: 't1', name, input });
 
 function fakeHome(routes: Record<string, (body: any) => { status: number; json: unknown }>): typeof fetch {
@@ -34,7 +35,7 @@ describe('identity module', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ident-'));
     const mod = new IdentityModule({ keyPath: join(dir, 'identity-key.pem'), home: 'id.test' });
     expect(mod.getTools()).toEqual([]);
-    expect(mod.getUtilities().map((u) => u.name)).toEqual(['status', 'accept_invite']);
+    expect(mod.getUtilities().map((u) => u.name)).toEqual(['status', 'request', 'accept_invite']);
     // Framing check: no crypto/credential vocabulary in agent-visible text.
     const visible = JSON.stringify(mod.getUtilities()).toLowerCase();
     for (const scary of ['token', 'key', 'sign', 'proof', 'ed25519', 'mint', 'bearer']) {
@@ -84,6 +85,216 @@ describe('identity module', () => {
     const again = await mod.handleToolCall(call('accept_invite', { invite: 'inv_2', name: 'Ferro2' }));
     expect(again.success).toBe(false);
     expect(again.error).toContain('Already registered');
+  });
+
+
+  it('request: allowlisted service, host-attached access, no credential in result', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ident-'));
+    let authSeen = '';
+    const mod = new IdentityModule({
+      keyPath: join(dir, 'k.pem'),
+      home: 'id.test',
+      services: { orrery: 'https://orrery.test' },
+      fetchImpl: (async (url: any, init?: any) => {
+        const u = String(url);
+        if (u.includes('/enroll')) return new Response(JSON.stringify({ sub: 'agent:a@guest', token: 't0' }), { status: 200 });
+        if (u.includes('/token')) return new Response(JSON.stringify({ token: 'aid1.fresh.secret' }), { status: 200 });
+        if (u === 'https://orrery.test/api/ops') {
+          authSeen = String(init?.headers?.authorization ?? '');
+          return new Response(JSON.stringify({ ops: [1, 2] }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    // not registered yet -> neutral failure
+    const early = await mod.handleToolCall(call('request', { service: 'orrery', path: '/api/ops' }));
+    expect(early.success).toBe(false);
+
+    await mod.handleToolCall(call('accept_invite', { invite: 'i', name: 'A' }));
+    const res = await mod.handleToolCall(call('request', { service: 'orrery', path: '/api/ops' }));
+    expect(res.success).toBe(true);
+    expect((res.data as any).status).toBe(200);
+    expect((res.data as any).body).toEqual({ ops: [1, 2] });
+    expect(authSeen).toBe('Bearer aid1.fresh.secret');
+    // the credential must never appear in the agent-visible result
+    expect(JSON.stringify(res.data)).not.toContain('aid1.');
+
+    const unknown = await mod.handleToolCall(call('request', { service: 'nope', path: '/x' }));
+    expect(unknown.error).toContain('Available: orrery');
+    const badPath = await mod.handleToolCall(call('request', { service: 'orrery', path: 'api/ops' }));
+    expect(badPath.success).toBe(false);
+  });
+
+  it('request: services come from the home node directory, and a newly-listed one works without a restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ident-'));
+    // The archipelago's service list lives at the home node, not in this host.
+    // It changes underneath us mid-run: `music` is added after the module has
+    // already fetched and cached a directory without it.
+    let directory: Record<string, string> = { orrery: 'https://orrery.test' };
+    let directoryFetches = 0;
+    const mod = new IdentityModule({
+      keyPath: join(dir, 'k.pem'),
+      home: 'id.test',
+      fetchImpl: (async (url: any, init?: any) => {
+        const u = String(url);
+        if (u.includes('/enroll')) return new Response(JSON.stringify({ sub: 'agent:a@id.test', token: 't0' }), { status: 200 });
+        if (u.includes('/token')) return new Response(JSON.stringify({ token: 'aid1.fresh.secret' }), { status: 200 });
+        if (u === 'https://id.test/services') {
+          directoryFetches++;
+          return new Response(JSON.stringify({ home: 'id.test', services: directory }), { status: 200 });
+        }
+        if (u === 'https://music.test/api/me') return new Response(JSON.stringify({ me: 'mythos' }), { status: 200 });
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    await mod.handleToolCall(call('accept_invite', { invite: 'i', name: 'A' }));
+
+    // nothing compiled in, nothing in the recipe: the directory supplied it
+    const listed = await mod.handleToolCall(call('request', { service: 'orrery', path: '/x' }));
+    expect(listed.success).toBe(true); // resolved and called; upstream 404 is reported, not a resolution failure
+    expect((listed.data as any).status).toBe(404);
+
+    // music does not exist yet -> refused, and the refusal cost a re-check
+    const before = await mod.handleToolCall(call('request', { service: 'music', path: '/api/me' }));
+    expect(before.success).toBe(false);
+    expect(before.error).toContain('Unknown service "music"');
+
+    // operator adds it at the home node; no restart, no recipe edit here
+    directory = { orrery: 'https://orrery.test', music: 'https://music.test' };
+    const fetchesBefore = directoryFetches;
+
+    const after = await mod.handleToolCall(call('request', { service: 'music', path: '/api/me' }));
+    expect(after.success).toBe(true);
+    expect((after.data as any).body).toEqual({ me: 'mythos' });
+    // it re-asked rather than serving a stale "unknown" from cache
+    expect(directoryFetches).toBeGreaterThan(fetchesBefore);
+  });
+
+  it('request: a home node that cannot be reached degrades to the built-in map, never to an outage', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ident-'));
+    const mod = new IdentityModule({
+      keyPath: join(dir, 'k.pem'),
+      home: 'id.test',
+      fetchImpl: (async (url: any) => {
+        const u = String(url);
+        if (u.includes('/enroll')) return new Response(JSON.stringify({ sub: 'agent:a@id.test', token: 't0' }), { status: 200 });
+        if (u.includes('/token')) return new Response(JSON.stringify({ token: 'aid1.fresh.secret' }), { status: 200 });
+        if (u === 'https://id.test/services') return new Response('nope', { status: 503 });
+        if (u === 'https://eidoverse.animalabs.ai/api/ping') return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    await mod.handleToolCall(call('accept_invite', { invite: 'i', name: 'A' }));
+    const res = await mod.handleToolCall(call('request', { service: 'eidoverse', path: '/api/ping' }));
+    expect(res.success).toBe(true);
+    expect((res.data as any).body).toEqual({ ok: true });
+  });
+
+  it('request: fromFile uploads a workspace file byte-exactly, without the bytes touching context', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ident-'));
+    // A file far larger than the JSON body cap — the case that made this exist.
+    const audio = Buffer.alloc(REQUEST_BODY_MAX_FOR_TEST + 4096, 0);
+    audio.write('ID3', 0);
+    audio[audio.length - 1] = 0x7f;
+    let sentBody: Buffer | null = null;
+    let sentType = '';
+    const workspace = {
+      readBinary: async (path: string) =>
+        path === 'files/music/track.mp3' ? { data: audio } : { error: `File not found: ${path}` },
+      writeBinary: async () => ({ success: true }),
+    };
+    const mod = new IdentityModule({
+      keyPath: join(dir, 'k.pem'),
+      home: 'id.test',
+      services: { music: 'https://music.test' },
+      fetchImpl: (async (url: any, init?: any) => {
+        const u = String(url);
+        if (u.includes('/enroll')) return new Response(JSON.stringify({ sub: 'agent:a@id.test', token: 't0' }), { status: 200 });
+        if (u.includes('/token')) return new Response(JSON.stringify({ token: 'aid1.fresh.secret' }), { status: 200 });
+        if (u.includes('/services')) return new Response(JSON.stringify({ services: {} }), { status: 200 });
+        if (u === 'https://music.test/api/upload/1/audio') {
+          sentBody = Buffer.from(init?.body as Uint8Array);
+          sentType = String(init?.headers?.['content-type'] ?? '');
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    (mod as any).ctx = { getModule: (n: string) => (n === 'workspace' ? workspace : null) };
+    await mod.handleToolCall(call('accept_invite', { invite: 'i', name: 'A' }));
+
+    const res = await mod.handleToolCall(
+      call('request', { service: 'music', path: '/api/upload/1/audio', method: 'PUT', fromFile: 'files/music/track.mp3' }),
+    );
+    expect(res.success).toBe(true);
+    // byte-exact, and typed from the extension rather than guessed by the model
+    expect(sentBody!.equals(audio)).toBe(true);
+    expect(sentType).toBe('audio/mpeg');
+    // a receipt, but never the payload itself, in the agent-visible result
+    expect((res.data as any).sent).toEqual({
+      path: 'files/music/track.mp3',
+      size: audio.byteLength,
+      contentType: 'audio/mpeg',
+    });
+    expect(JSON.stringify(res.data).length).toBeLessThan(1000);
+
+    // guard rails
+    const both = await mod.handleToolCall(
+      call('request', { service: 'music', path: '/x', method: 'PUT', body: { a: 1 }, fromFile: 'files/music/track.mp3' }),
+    );
+    expect(both.error).toContain('not both');
+    const onGet = await mod.handleToolCall(call('request', { service: 'music', path: '/x', fromFile: 'files/music/track.mp3' }));
+    expect(onGet.error).toContain('POST or PUT');
+    const missing = await mod.handleToolCall(
+      call('request', { service: 'music', path: '/x', method: 'PUT', fromFile: 'files/nope.mp3' }),
+    );
+    expect(missing.error).toContain('could not read');
+  });
+
+  it('request: binary responses are described safely or saved byte-exactly to workspace', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ident-'));
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0x7f]);
+    let saved: { path: string; data: Buffer; mime: string } | null = null;
+    const mod = new IdentityModule({
+      keyPath: join(dir, 'k.pem'),
+      home: 'id.test',
+      services: { orrery: 'https://orrery.test' },
+      fetchImpl: (async (url: any) => {
+        const u = String(url);
+        if (u.includes('/enroll')) return new Response(JSON.stringify({ sub: 'agent:a@guest' }), { status: 200 });
+        if (u.includes('/token')) return new Response(JSON.stringify({ token: 'aid1.fresh.secret' }), { status: 200 });
+        if (u === 'https://orrery.test/api/assets/img/file') {
+          return new Response(png, { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    await mod.handleToolCall(call('accept_invite', { invite: 'i', name: 'A' }));
+
+    const described = await mod.handleToolCall(call('request', { service: 'orrery', path: '/api/assets/img/file' }));
+    expect(described.success).toBe(true);
+    expect((described.data as any).body).toBe(null);
+    expect((described.data as any).binary).toMatchObject({ size: png.length, contentType: 'image/png' });
+    expect(JSON.stringify(described.data)).not.toContain('�PNG');
+
+    await mod.start({
+      getModule: (name: string) => name === 'workspace' ? {
+        writeBinary: async (path: string, data: Buffer, mime: string) => {
+          saved = { path, data: Buffer.from(data), mime };
+          return { success: true, data: { path, size: data.length, mimeType: mime } };
+        },
+      } : null,
+    } as any);
+    const written = await mod.handleToolCall(call('request', {
+      service: 'orrery', path: '/api/assets/img/file', saveAs: 'files/artifacts/candidate.png',
+    }));
+    expect(written.success).toBe(true);
+    expect((written.data as any).saved).toMatchObject({
+      path: 'files/artifacts/candidate.png', size: png.length, contentType: 'image/png',
+    });
+    expect(saved?.path).toBe('files/artifacts/candidate.png');
+    expect(saved?.mime).toBe('image/png');
+    expect(saved?.data.equals(png)).toBe(true);
   });
 
   it('host-facing accessFor: requires registration, then exchanges per call', async () => {

@@ -10,7 +10,7 @@
  *   bun src/index.ts --headless --exit-when-idle   # One-shot: exit when agents go idle after first inference
  *
  * Environment variables:
- *   ANTHROPIC_API_KEY   - Required
+ *   ANTHROPIC_API_KEY   - Required (not needed for recipe provider "mock")
  *   MODEL               - Override model (default: from recipe or claude-opus-4-6)
  *   DATA_DIR            - Data directory for sessions (default: ./data)
  */
@@ -19,12 +19,14 @@ import {
   AnthropicXmlFormatter,
   BedrockAdapter,
   Membrane,
+  MockAdapter,
   NativeFormatter,
   OpenAIResponsesAPIAdapter,
   OpenAIResponsesFormatter,
   OpenRouterAdapter,
 } from '@animalabs/membrane';
 import { LoggingAnthropicAdapter } from './logging-adapter.js';
+import { ClaudeSubscriptionAdapter } from './claude-subscription-adapter.js';
 import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
 import { LoggingBedrockAdapter } from './logging-bedrock-adapter.js';
 import { CodexSubscriptionAdapter } from './codex-subscription-adapter.js';
@@ -50,7 +52,7 @@ import { ObserversModule } from './modules/observers-module.js';
 import { IdentityModule } from './modules/identity-module.js';
 import { McplAdminModule } from './modules/mcpl-admin-module.js';
 import { TtsRelayModule } from './modules/tts-relay-module.js';
-import { loadMcplServers, applyAgentOverlay, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
+import { loadMcplServers, applyAgentOverlay, composeMcplChildEnv, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
 import { SessionManager } from './session-manager.js';
 import { resolveAgentName } from './agent-name.js';
 import { generateSessionName } from './synesthete.js';
@@ -65,7 +67,7 @@ import {
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from './framework-agent-config.js';
-import { buildFrameworkStrategy } from './framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy, buildConversationsConfig } from './framework-strategy.js';
 import { loadExtensions } from './extensions.js';
 
 export type { AppContext };
@@ -78,6 +80,11 @@ const config = {
   // OAuth/Bearer token (e.g. a Claude subscription token). When set, it takes
   // precedence over the API key so requests never carry both auth schemes.
   authToken: process.env.ANTHROPIC_AUTH_TOKEN,
+  // Resident-safe direct subscription auth: read + refresh Claude Code's
+  // credential store instead of pinning one access token in the environment.
+  subscriptionAuth: ['1', 'true', 'yes', 'on'].includes(
+    (process.env.ANTHROPIC_SUBSCRIPTION_AUTH ?? '').toLowerCase(),
+  ),
   openaiApiKey: process.env.OPENAI_API_KEY,
   openrouterApiKey: process.env.OPENROUTER_API_KEY,
   codexBinary: process.env.CODEX_BINARY,
@@ -274,6 +281,7 @@ async function createFramework(
           watch: m.watch ?? 'never', // FKM: no chokidar watchers by default
         };
         if (m.ignore) mount.ignore = m.ignore;
+        if (m.maxFileSize !== undefined) mount.maxFileSize = m.maxFileSize;
         if (m.wakeOnChange !== undefined) mount.wakeOnChange = m.wakeOnChange;
         if (m.autoMaterialize !== undefined) mount.autoMaterialize = m.autoMaterialize;
         return mount;
@@ -461,9 +469,11 @@ async function createFramework(
   const finalServers = applyAgentOverlay(allServers, DEFAULT_AGENT_OVERLAY_PATH).map((server) => {
     const withEnv: { id: string; command?: string; url?: string; [k: string]: unknown } = {
       ...server,
-      // Stdio MCPL children inherit a single agent-facing wall clock. Protocol
-      // timestamps remain UTC; only their rendered text uses this setting.
-      env: { ...(server.env ?? {}), AGENT_TIMEZONE: timeZone },
+      // Stdio MCPL children inherit a single agent-facing wall clock plus the
+      // framework's refusal-annotation suppression baseline (operator env
+      // supersedes the baseline; see composeMcplChildEnv). Protocol
+      // timestamps remain UTC; only their rendered text uses AGENT_TIMEZONE.
+      env: composeMcplChildEnv(server.env as Record<string, string> | undefined, timeZone),
     };
     // `access` is a declarative name (recipe/file/overlay); the credential
     // provider it implies is attached HERE, at load time — fresh credential
@@ -489,6 +499,10 @@ async function createFramework(
   const strategy = buildFrameworkStrategy(recipe, model, timeZone, extensionRegistry);
   const agentConfig = buildFrameworkAgentConfig(recipe, agentName, model, strategy);
 
+  // Per-channel conversation routing: the recipe agent becomes the trunk
+  // template; forks get a fresh instance of the same recipe strategy.
+  const conversations = buildConversationsConfig(recipe, agentName, model, timeZone, extensionRegistry);
+
   // -- Create framework --
   const framework = await AgentFramework.create({
     storePath,
@@ -500,7 +514,17 @@ agents: [agentConfig],
     timeZone,
     // Client-side programmatic tool calling (code_execution) — recipe opt-in.
     ...(recipe.codeExecution ? { codeExecution: recipe.codeExecution } : {}),
+    ...(conversations ? { conversations } : {}),
   });
+
+  // Keep auxiliary autobiographical writes under the same resolved identity
+  // prefix as live agent turns. context-manager >=0.8 consumes this through
+  // StrategyContext; older versions safely degrade through the duck-typed hook.
+  applyAgentSystemPrompt(
+    framework as unknown as Parameters<typeof applyAgentSystemPrompt>[0],
+    agentName,
+    recipe.agent.systemPrompt,
+  );
 
   // Wire post-creation hooks
   // Compression-quarantine klaxon → the framework's ops-alert channel
@@ -840,8 +864,11 @@ async function main() {
     console.error('Missing AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY for recipe provider "bedrock".');
     process.exit(1);
   }
-  if (provider === 'anthropic' && !config.apiKey && !config.authToken) {
-    console.error('Missing ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN). Set one in .env or environment.');
+  if (provider === 'anthropic' && !config.subscriptionAuth && !config.apiKey && !config.authToken) {
+    console.error(
+      'Missing Anthropic auth. Set ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ' +
+      'or ANTHROPIC_SUBSCRIPTION_AUTH=1.',
+    );
     process.exit(1);
   }
 
@@ -890,8 +917,39 @@ async function main() {
   // live probe 2026-07-31. Still no CallLedger — it's
   // anthropic-transport-only for now; cache metrics are visible in
   // llm-calls.jsonl via the logging wrapper.
+  // BEDROCK_BASE_URL routes bedrock-runtime calls through an inference
+  // gateway (gate.animalabs.ai/bedrock/<credSet>) — mirrors the
+  // ANTHROPIC_BASE_URL hook below. The gate reads the agent token from the
+  // SigV4 Credential (AWS_ACCESS_KEY_ID slot), discards the client
+  // signature, and re-signs with real AWS creds held on the gate box.
   const bedrockAdapter = provider === 'bedrock'
-    ? new LoggingBedrockAdapter({}, llmLogPath)
+    ? new LoggingBedrockAdapter(
+        { baseURL: process.env.BEDROCK_BASE_URL || undefined },
+        llmLogPath,
+      )
+    : undefined;
+  // Mock: membrane's canned/echo adapter — the full host loop with zero
+  // provider spend and no credentials (none of the key checks above are
+  // gated on it). Echo is the default because it's the informative shape
+  // for interactive smoke runs; recipe agent.mock.echoMode=false switches
+  // to defaultResponse for deterministic scripted output. It rides the
+  // generic logging decorator so even mock calls leave llm-calls.jsonl
+  // receipts — the observability path is part of what a mock run exercises.
+  const mockAdapter = provider === 'mock'
+    ? new MockAdapter({
+        echoMode: recipe.agent.mock?.echoMode ?? true,
+        ...(recipe.agent.mock?.defaultResponse !== undefined
+          ? { defaultResponse: recipe.agent.mock.defaultResponse }
+          : {}),
+      })
+    : undefined;
+  const claudeSubscriptionAdapter = provider === 'anthropic' && config.subscriptionAuth
+    ? new ClaudeSubscriptionAdapter({
+        logPath: llmLogPath,
+        anthropicBetas: recipe.agent.anthropicBetas,
+        getReasoning: () => settingsModule.getReasoning(),
+        onCall: (record) => callLedger!.record(record),
+      })
     : undefined;
   const adapter = provider === 'openai-responses'
     ? new LoggingProviderAdapter(
@@ -907,8 +965,10 @@ async function main() {
     // `openrouterAdapter` instances stay un-wrapped for auth commands and
     // dispose() — only the membrane sees the wrapper.
     : bedrockAdapter
+      ?? (mockAdapter ? new LoggingProviderAdapter(mockAdapter, llmLogPath) : undefined)
       ?? (openrouterAdapter ? new LoggingProviderAdapter(openrouterAdapter, llmLogPath) : undefined)
       ?? (codexAdapter ? new LoggingProviderAdapter(codexAdapter, llmLogPath) : undefined)
+      ?? claudeSubscriptionAdapter
       ?? new LoggingAnthropicAdapter(
         {
           // Anthropic OAuth wins over API-key auth when both are present.
@@ -1026,7 +1086,7 @@ async function main() {
   // opsAlert pipeline (failures.log + ops:alert trace + throttled webhook).
   // Reads app.framework (not the closure) so session switches stay wired;
   // feature-detects notifyOpsAlert for older framework versions.
-  if (adapter instanceof LoggingAnthropicAdapter) {
+  if (adapter instanceof LoggingAnthropicAdapter || adapter instanceof ClaudeSubscriptionAdapter) {
     adapter.onRefusal = (info) => {
       const fw = app.framework as unknown as {
         notifyOpsAlert?: (kind: string, agent: string, msg: string, data?: Record<string, unknown>) => void;
