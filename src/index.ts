@@ -83,7 +83,7 @@ import {
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from './framework-agent-config.js';
-import { buildFrameworkStrategy, buildConversationsConfig } from './framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy, buildConversationsConfig } from './framework-strategy.js';
 import { buildWorkspaceMounts } from './workspace-mounts.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
 import { loadExtensions } from './extensions.js';
@@ -591,6 +591,15 @@ agents: [agentConfig],
     // the framework's own built-ins.
     ...(toolClassConfig(recipe) as object),
   });
+
+  // Keep the resident's maintenance and compression calls under the same
+  // resolved identity prefix as its live turns. Per-channel conversations are
+  // a separate deprecated framework path and are not configured by Fable.
+  applyAgentSystemPrompt(
+    framework as unknown as Parameters<typeof applyAgentSystemPrompt>[0],
+    agentName,
+    recipe.agent.systemPrompt,
+  );
 
   // Wire post-creation hooks
 

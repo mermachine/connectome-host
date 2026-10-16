@@ -8,7 +8,7 @@
  * (subagents/lessons/retrieval).
  */
 import { describe, expect, test } from 'bun:test';
-import { buildFrameworkStrategy } from '../src/framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy } from '../src/framework-strategy.js';
 import { DEFAULT_RECIPE, validateRecipe } from '../src/recipe.js';
 
 function recipe(agent: Record<string, unknown> = {}) {
@@ -119,6 +119,29 @@ describe('standard-recipe memory defaults', () => {
       'America/Los_Angeles',
     );
     expect(configView(omitted).productionBudgetTokens).toBeUndefined();
+  });
+
+  test('resolved live system prompt is wired to the named context manager', () => {
+    const calls: Array<string | undefined> = [];
+    const contextManager = { setSystemPrompt: (text: string | undefined) => calls.push(text) };
+    const framework = {
+      getAllAgents: () => [
+        { name: 'Other', getContextManager: () => ({}) },
+        { name: 'Mira', getContextManager: () => contextManager },
+      ],
+    };
+
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(true);
+    expect(calls).toEqual(['live-prefix']);
+    expect(applyAgentSystemPrompt(framework, 'Mira', '')).toBe(false);
+    expect(applyAgentSystemPrompt(framework, 'Missing', 'x')).toBe(false);
+  });
+
+  test('system prompt wiring is compatible with a context manager that lacks the hook', () => {
+    const framework = {
+      getAllAgents: () => [{ name: 'Mira', getContextManager: () => ({}) }],
+    };
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(false);
   });
 
   test('explicit recipe values override the defaults', () => {

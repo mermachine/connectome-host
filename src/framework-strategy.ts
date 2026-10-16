@@ -146,6 +146,31 @@ export function buildFrameworkStrategy(
 }
 
 /**
+ * Thread the resolved live identity prefix into Context Manager maintenance
+ * calls. Agent inference already receives this prefix through AgentConfig;
+ * compression and merges must receive the same identity policy. Duck typing
+ * keeps older Context Manager releases launchable.
+ */
+export function applyAgentSystemPrompt(
+  framework: {
+    getAllAgents(): Array<{
+      name: string;
+      getContextManager(): { setSystemPrompt?: (text: string | undefined) => void };
+    }>;
+  },
+  agentName: string,
+  systemPrompt: string | undefined,
+): boolean {
+  if (!systemPrompt) return false;
+  const agent = framework.getAllAgents().find((candidate) => candidate.name === agentName);
+  const contextManager = agent?.getContextManager();
+  const setSystemPrompt = contextManager?.setSystemPrompt;
+  if (!setSystemPrompt) return false;
+  setSystemPrompt.call(contextManager, systemPrompt);
+  return true;
+}
+
+/**
  * Map a recipe's `conversations` block to the framework's
  * ConversationRouterConfig. The host supplies the two fields a recipe
  * cannot: `templateAgent` is the recipe's own (sole) agent, and
