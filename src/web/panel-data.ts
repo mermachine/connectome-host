@@ -50,6 +50,7 @@ export const PANEL_OPS = [
   'quota',
   'credential',
   'credential-action',
+  'provider-wait-release',
 ] as const;
 export type PanelOp = (typeof PANEL_OPS)[number];
 
@@ -126,6 +127,19 @@ export async function runPanelOp(
         return { ok: true, data: buildCredentialSnapshot(app) };
       case 'credential-action':
         return { ok: true, data: await applyCredentialAction(app, params) };
+      case 'provider-wait-release': {
+        const agent = resolveAgent(app, params.agent);
+        requireAgent(app, agent);
+        const model = typeof params.model === 'string' ? params.model.trim() : '';
+        if (model.length === 0 || model === '*') {
+          throw new PanelError('provider-wait-release requires one exact model name', 400);
+        }
+        const by = typeof params.by === 'string' && params.by.trim().length > 0
+          ? params.by.trim()
+          : 'operator-panel';
+        const released = app.framework.releaseProviderWait(agent, model, by);
+        return { ok: true, data: { agent, model, released } };
+      }
       case 'context-makeup':
         return { ok: true, data: await buildContextMakeup(app, resolveAgent(app, params.agent)) };
       case 'context-coverage':

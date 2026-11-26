@@ -185,6 +185,38 @@ describe('headless daemon — panel-request / panel-response', () => {
     expect(data.agents ?? data.runtimeSettings ?? data.contextComposition).toBeDefined();
   });
 
+  test('op=provider-wait-release releases one exact model through the framework', async () => {
+    const res = await panel('provider-wait-release', {
+      agent: 'commander',
+      model: 'claude-fable-5',
+      by: 'headless-panel-test',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.data).toEqual({ agent: 'commander', model: 'claude-fable-5', released: [] });
+  });
+
+  test('op=provider-wait-release refuses an omitted, blank or wildcard model with 400, releasing nothing', async () => {
+    for (const params of [{ agent: 'commander' }, { agent: 'commander', model: '  ' }, { agent: 'commander', model: '*' }]) {
+      const res = await panel('provider-wait-release', params);
+      expect({ model: (params as { model?: string }).model, ok: res.ok, status: res.status })
+        .toEqual({ model: (params as { model?: string }).model, ok: false, status: 400 });
+      expect(res.error).toBe('provider-wait-release requires one exact model name');
+    }
+  });
+
+  test('op=provider-wait-release is refused with 409 while the host is quiesced for a release switch', async () => {
+    const quiesced = await switchRequest({ op: 'quiesce', to: '9.9.9', waitMs: 0 });
+    expect(quiesced.ok).toBe(true);
+    try {
+      const res = await panel('provider-wait-release', { agent: 'commander', model: 'claude-fable-5' });
+      expect({ ok: res.ok, status: res.status }).toEqual({ ok: false, status: 409 });
+      expect(res.error).toBe(quiescedRefusal('provider-wait-release'));
+    } finally {
+      expect((await switchRequest({ op: 'resume' })).ok).toBe(true);
+    }
+    expect((await panel('provider-wait-release', { agent: 'commander', model: 'claude-fable-5' })).ok).toBe(true);
+  });
+
   test('op=settings returns the primary agent runtime settings', async () => {
     const res = await panel('settings');
     expect(res.ok).toBe(true);

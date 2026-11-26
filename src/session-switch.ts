@@ -71,6 +71,7 @@ export const PANEL_OPS_THAT_CHANGE_THE_SESSION: ReadonlySet<string> = new Set<Pa
   'settings-cancel-transition',
   'pin-add',
   'pin-remove',
+  'provider-wait-release',
 ]);
 
 /** The refusal every entry gives an action that would change the session
