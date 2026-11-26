@@ -116,9 +116,9 @@ import {
   runningFit,
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
-import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption } from './framework-agent-config.js';
+import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, systemPromptFor } from './framework-agent-config.js';
 import { probeAccountBinding } from './thinking-binding-probe.js';
-import { buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
 import { holdBootTraces, type BootTraceHold } from './boot-traces.js';
 import { AUDIT_STORES_FLAG, auditStoresFromEntry, checkActiveStore, placesOnTrial } from './update/audit-stores.js';
 import { buildWorkspaceMounts } from './workspace-mounts.js';
@@ -558,6 +558,17 @@ agents: [agentConfig],
     inferenceBounds: recipe.inferenceBounds,
     toolResultInlineMaxChars: recipe.toolResultInlineMaxChars,
   });
+
+  // Keep the resident's maintenance and compression calls under the same
+  // resolved identity prefix as its live turns (the value buildFrameworkAgentConfig
+  // gives the agent). Set before framework.start() (start-framework.ts), so no
+  // maintenance tick or compression can run without it. Per-channel
+  // conversations are a separate deprecated framework path, not configured here.
+  applyAgentSystemPrompt(
+    framework as unknown as Parameters<typeof applyAgentSystemPrompt>[0],
+    agentName,
+    systemPromptFor(recipe.agent.systemPrompt),
+  );
 
   // An agent-framework without the heartbeat ignores modules.heartbeat: the
   // agent then has no heartbeat or reminders at all, which is said here.

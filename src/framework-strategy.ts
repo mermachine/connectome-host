@@ -204,6 +204,31 @@ export function buildFrameworkStrategy(
 }
 
 /**
+ * Thread the resolved live identity prefix into Context Manager maintenance
+ * calls. Agent inference already receives this prefix through AgentConfig;
+ * compression and merges must receive the same identity policy. Duck typing
+ * keeps older Context Manager releases launchable.
+ */
+export function applyAgentSystemPrompt(
+  framework: {
+    getAllAgents(): Array<{
+      name: string;
+      getContextManager(): { setSystemPrompt?: (text: string | undefined) => void };
+    }>;
+  },
+  agentName: string,
+  systemPrompt: string | undefined,
+): boolean {
+  if (!systemPrompt) return false;
+  const agent = framework.getAllAgents().find((candidate) => candidate.name === agentName);
+  const contextManager = agent?.getContextManager();
+  const setSystemPrompt = contextManager?.setSystemPrompt;
+  if (!setSystemPrompt) return false;
+  setSystemPrompt.call(contextManager, systemPrompt);
+  return true;
+}
+
+/**
  * agent-framework gives a fork a passthrough strategy, with no compression,
  * when no strategyFactory is given, so the factory builds a new instance of
  * the recipe's strategy for each fork: a strategy instance holds state and

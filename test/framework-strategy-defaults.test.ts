@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { defaultTokenEstimator } from '@animalabs/context-manager';
-import { buildFrameworkStrategy, standardKvUnifiedConfig, strategyMessageCap } from '../src/framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy, standardKvUnifiedConfig, strategyMessageCap } from '../src/framework-strategy.js';
 import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
 import { DEFAULT_RECIPE, validateRecipe } from '../src/recipe.js';
 
@@ -217,6 +217,36 @@ describe('standard-recipe memory defaults', () => {
         strategy: { type: 'autobiographical', recoverLiteralThinkingWrappedCompression: bad as never },
       })).toThrow('recoverLiteralThinkingWrappedCompression must be a boolean');
     }
+  });
+
+  test('resolved live system prompt is wired to the named context manager', () => {
+    const calls: Array<string | undefined> = [];
+    const contextManager = { setSystemPrompt: (text: string | undefined) => calls.push(text) };
+    const framework = {
+      getAllAgents: () => [
+        { name: 'Other', getContextManager: () => ({}) },
+        { name: 'Mira', getContextManager: () => contextManager },
+      ],
+    };
+
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(true);
+    expect(calls).toEqual(['live-prefix']);
+    expect(applyAgentSystemPrompt(framework, 'Mira', '')).toBe(false);
+    expect(applyAgentSystemPrompt(framework, 'Missing', 'x')).toBe(false);
+  });
+
+  test('system prompt wiring is compatible with a context manager that lacks the hook', () => {
+    const framework = {
+      getAllAgents: () => [{ name: 'Mira', getContextManager: () => ({}) }],
+    };
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(false);
+  });
+
+  test('the installed context-manager offers the setSystemPrompt hook the wiring duck-types', async () => {
+    // A renamed or removed hook would make applyAgentSystemPrompt return false
+    // silently, leaving every compression and merge without the live prompt.
+    const { ContextManager } = await import('@animalabs/context-manager');
+    expect(typeof (ContextManager.prototype as { setSystemPrompt?: unknown }).setSystemPrompt).toBe('function');
   });
 
   test('explicit recipe values override the defaults', () => {
