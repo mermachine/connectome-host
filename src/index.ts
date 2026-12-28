@@ -124,10 +124,10 @@ import {
   runningFit,
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
-import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames } from './framework-agent-config.js';
+import { buildFrameworkAgentConfig, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, systemPromptFor, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames } from './framework-agent-config.js';
 import { probeAccountBinding } from './thinking-binding-probe.js';
 import { loadModelFacts, modelFacts, refreshModelFacts } from './model-facts.js';
-import { buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy, buildConversationsConfig, dendriteCreateOptions } from './framework-strategy.js';
 import { holdBootTraces, type BootTraceHold } from './boot-traces.js';
 import { AUDIT_STORES_FLAG, auditStoresFromEntry, checkActiveStore, placesOnTrial } from './update/audit-stores.js';
 import { ownSettingsMount, workspaceConfig } from './workspace-mounts.js';
@@ -589,6 +589,15 @@ agents: [agentConfig],
     inferenceBounds: recipe.inferenceBounds,
     toolResultInlineMaxChars: recipe.toolResultInlineMaxChars,
   });
+
+  // Compression and merge calls should receive the same resolved identity
+  // prefix as live turns. This runs before startFramework() can start the
+  // framework's maintenance loop, on boot and on every session switch.
+  applyAgentSystemPrompt(
+    framework as unknown as Parameters<typeof applyAgentSystemPrompt>[0],
+    agentName,
+    systemPromptFor(recipe.agent.systemPrompt),
+  );
 
   try {
     // An agent-framework without the heartbeat ignores modules.heartbeat: the

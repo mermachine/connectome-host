@@ -167,6 +167,28 @@ export function buildFrameworkStrategy(
       : new AutobiographicalStrategy(autobiographicalOpts);
 }
 
+/** Give context maintenance the same resolved identity prefix as live turns. */
+export function applyAgentSystemPrompt(
+  framework: {
+    getAllAgents(): Array<{
+      name: string;
+      getContextManager(): { setSystemPrompt?: (text: string | undefined) => void };
+    }>;
+  },
+  agentName: string,
+  systemPrompt: string | undefined,
+): boolean {
+  if (!systemPrompt) return false;
+  const agent = framework.getAllAgents()
+    .find((candidate) => candidate.name === agentName);
+  if (!agent) return false;
+  const contextManager = agent.getContextManager();
+  const setSystemPrompt = contextManager.setSystemPrompt;
+  if (!setSystemPrompt) return false;
+  setSystemPrompt.call(contextManager, systemPrompt);
+  return true;
+}
+
 /**
  * agent-framework gives a fork a passthrough strategy, with no compression,
  * when no strategyFactory is given, so the factory builds a new instance of

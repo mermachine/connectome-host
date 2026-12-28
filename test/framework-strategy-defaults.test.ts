@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { readFile } from 'node:fs/promises';
 import { defaultTokenEstimator } from '@animalabs/context-manager';
-import { buildFrameworkStrategy, standardKvUnifiedConfig, strategyMessageCap } from '../src/framework-strategy.js';
+import { applyAgentSystemPrompt, buildFrameworkStrategy, standardKvUnifiedConfig, strategyMessageCap } from '../src/framework-strategy.js';
 import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
 import { DEFAULT_RECIPE, validateRecipe } from '../src/recipe.js';
 
@@ -217,6 +218,66 @@ describe('standard-recipe memory defaults', () => {
         strategy: { type: 'autobiographical', recoverLiteralThinkingWrappedCompression: bad as never },
       })).toThrow(/^Recipe agent\.strategy\.recoverLiteralThinkingWrappedCompression must be true or false, got /);
     }
+  });
+
+  test('resolved live system prompt is wired to the named context manager before the framework starts', () => {
+    const order: string[] = [];
+    const contextManager = {
+      setSystemPrompt: (text: string | undefined) => order.push(`prompt:${text}`),
+    };
+    const framework = {
+      getAllAgents: () => [
+        { name: 'Other', getContextManager: () => ({}) },
+        { name: 'Mira', getContextManager: () => contextManager },
+      ],
+      start: () => order.push('start'),
+    };
+
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(true);
+    framework.start();
+    expect(order).toEqual(['prompt:live-prefix', 'start']);
+  });
+
+  test('an empty resolved prompt does not change context maintenance identity', () => {
+    const calls: Array<string | undefined> = [];
+    const framework = {
+      getAllAgents: () => [{
+        name: 'Mira',
+        getContextManager: () => ({ setSystemPrompt: (text: string | undefined) => calls.push(text) }),
+      }],
+    };
+
+    expect(applyAgentSystemPrompt(framework, 'Mira', '')).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  test('a missing named agent leaves context maintenance unchanged', () => {
+    const framework = {
+      getAllAgents: () => [{ name: 'Other', getContextManager: () => ({}) }],
+    };
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(false);
+  });
+
+  test('a context-manager release without the prompt hook is left unchanged', () => {
+    const framework = {
+      getAllAgents: () => [{ name: 'Mira', getContextManager: () => ({}) }],
+    };
+    expect(applyAgentSystemPrompt(framework, 'Mira', 'live-prefix')).toBe(false);
+  });
+
+  test('the installed context-manager exposes the maintenance prompt hook', async () => {
+    const { ContextManager } = await import('@animalabs/context-manager');
+    expect(typeof (ContextManager.prototype as { setSystemPrompt?: unknown }).setSystemPrompt).toBe('function');
+  });
+
+  test('the production framework creation path applies the prompt before post-create setup', async () => {
+    const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+    const created = source.indexOf('const framework = await AgentFramework.create({');
+    const applied = source.indexOf('applyAgentSystemPrompt(', created);
+    const postCreateSetup = source.indexOf('try {', created);
+    expect(created).toBeGreaterThan(-1);
+    expect(applied).toBeGreaterThan(created);
+    expect(applied).toBeLessThan(postCreateSetup);
   });
 
   test('explicit recipe values override the defaults', () => {
